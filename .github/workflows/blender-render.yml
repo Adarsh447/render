@@ -1,6 +1,8 @@
 name: Render Blender Animation
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       blend_file:
@@ -37,7 +39,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          FILE="${{ inputs.blend_file }}"
+          FILE="${{ inputs.blend_file || 'animation.blend' }}"
           if [[ "$FILE" != *.blend || ! -f "$FILE" ]]; then
             echo "::error::Choose a .blend file that exists in the repository."
             exit 1
@@ -102,7 +104,7 @@ jobs:
           bpy.ops.wm.save_as_mainfile(filepath=str(root / "repaired_project.blend"))
           PY
 
-          FILE="${{ inputs.blend_file }}"
+          FILE="${{ inputs.blend_file || 'animation.blend' }}"
           blender --background "$FILE" --python repair_missing_images.py
 
       - name: Render animation
@@ -115,15 +117,15 @@ jobs:
           export LIBGL_ALWAYS_SOFTWARE=1
           export MESA_LOADER_DRIVER_OVERRIDE=llvmpipe
           ARGS=(--background repaired_project.blend --render-output "$(pwd)/output/frames/frame_")
-          if [[ -n "${{ inputs.frame_start }}" ]]; then ARGS+=(--frame-start "${{ inputs.frame_start }}"); fi
-          if [[ -n "${{ inputs.frame_end }}" ]]; then ARGS+=(--frame-end "${{ inputs.frame_end }}"); fi
+          if [[ -n "${{ inputs.frame_start || '' }}" ]]; then ARGS+=(--frame-start "${{ inputs.frame_start || '' }}"); fi
+          if [[ -n "${{ inputs.frame_end || '' }}" ]]; then ARGS+=(--frame-end "${{ inputs.frame_end || '' }}"); fi
           blender "${ARGS[@]}" --render-anim
 
       - name: Encode MP4
         shell: bash
         run: |
           set -euo pipefail
-          FPS="${{ inputs.fps }}"
+          FPS="${{ inputs.fps || '' }}"
           if [[ -z "$FPS" ]]; then
             FPS=$(blender --background repaired_project.blend --python-expr "import bpy; print('OUTPUT_FPS=' + str(bpy.context.scene.render.fps / bpy.context.scene.render.fps_base))" 2>/dev/null | sed -n 's/.*OUTPUT_FPS=//p' | tail -1)
           fi
