@@ -47,7 +47,6 @@ jobs:
           SIZE=$(stat -c%s "$FILE")
           if (( SIZE < 1000 )); then
             echo "::error::$FILE is only $SIZE bytes. It appears to be an empty placeholder, not your Blender project."
-            echo "Upload your actual .blend file to the repository, replacing the placeholder."
             exit 1
           fi
           if [[ -f meadow_2_4k.exr ]]; then
@@ -56,21 +55,25 @@ jobs:
             echo "::warning::meadow_2_4k.exr is not in the repository."
           fi
 
-      - name: Install Blender and FFmpeg
+      - name: Install Blender
         run: |
           sudo apt-get update
-          sudo apt-get install -y blender ffmpeg libegl1 libgl1 libgles2 libgbm1 libglx-mesa0 mesa-vulkan-drivers
+          sudo apt-get install -y blender libegl1 libgl1 libgles2 libgbm1 libglx-mesa0 mesa-vulkan-drivers
 
-      - name: Repair missing image references
+      - name: Repair missing image references and configure video output
         shell: bash
         run: |
+          set -euo pipefail
           cat > repair_missing_images.py <<'PY'
           import bpy, os
           from pathlib import Path
 
           root = Path(os.getcwd())
           fallback_hdri = root / "meadow_2_4k.exr"
+          output_dir = root / "output"
+          output_dir.mkdir(exist_ok=True)
           repaired = []
+
           for image in list(bpy.data.images):
               if image.source not in {'FILE', 'TILED'}:
                   continue
@@ -79,7 +82,6 @@ jobs:
               if candidate and candidate.exists():
                   continue
 
-              # Reuse the supplied HDRI for missing EXR environment images.
               if image.filepath.lower().endswith(".exr") and fallback_hdri.exists():
                   image.filepath = str(fallback_hdri)
                   try:
@@ -89,8 +91,6 @@ jobs:
                   repaired.append((image.name, "meadow_2_4k.exr"))
                   continue
 
-              # Replace unavailable texture files with a neutral generated image.
-              # This keeps the render running, although the original texture detail is lost.
               image.source = 'GENERATED'
               image.generated_type = 'BLANK'
               image.generated_width = 2
@@ -98,57 +98,49 @@ jobs:
               image.generated_color = (0.5, 0.5, 0.5, 1.0)
               repaired.append((image.name, "neutral gray fallback"))
 
-          # Force Cycles on CPU so rendering does not depend on a working headless EGL/Eevee context.
           scene = bpy.context.scene
           scene.render.engine = 'CYCLES'
           scene.cycles.device = 'CPU'
           scene.cycles.samples = 32
           scene.cycles.use_denoising = True
-          scene.render.image_settings.file_format = 'PNG'
+
+          # This Blender build exposes FFMPEG as the available output format.
+          # Render the animation directly to MP4 instead of requesting PNG frames.
+          scene.render.image_settings.file_format = 'FFMPEG'
+          scene.render.ffmpeg.format = 'MPEG4'
+          scene.render.ffmpeg.codec = 'H264'
+          scene.render.filepath = str(output_dir / "animation")
+          fps = os.environ.get("RENDER_FPS", "").strip()
+          if fps:
+              scene.render.fps = int(float(fps))
+              scene.render.fps_base = 1.0
 
           print("IMAGE_REPAIR_SUMMARY")
           for name, replacement in repaired:
               print(f"REPAIRED_IMAGE: {name} -> {replacement}")
+
           bpy.ops.wm.save_as_mainfile(filepath=str(root / "repaired_project.blend"))
           PY
 
           FILE="${{ inputs.blend_file || 'animation.blend' }}"
-          blender --background "$FILE" --python repair_missing_images.py
+          RENDER_FPS="${{ inputs.fps || '' }}" blender --background "$FILE" --python repair_missing_images.py
+          test -s repaired_project.blend || { echo "::error::Repair step did not create repaired_project.blend"; exit 1; }
 
-      - name: Render animation
+      - name: Render animation to MP4
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p output/frames
-          # Cycles is forced to CPU in the repair script; no EGL/GPU context required.
-          ARGS=(--background repaired_project.blend --render-output "$(pwd)/output/frames/frame_")
+          ARGS=(--background repaired_project.blend)
           if [[ -n "${{ inputs.frame_start || '' }}" ]]; then ARGS+=(--frame-start "${{ inputs.frame_start || '' }}"); fi
           if [[ -n "${{ inputs.frame_end || '' }}" ]]; then ARGS+=(--frame-end "${{ inputs.frame_end || '' }}"); fi
           blender "${ARGS[@]}" --render-anim
-
-      - name: Encode MP4
-        shell: bash
-        run: |
-          set -euo pipefail
-          FPS="${{ inputs.fps || '' }}"
-          if [[ -z "$FPS" ]]; then
-            FPS=$(blender --background repaired_project.blend --python-expr "import bpy; print('OUTPUT_FPS=' + str(bpy.context.scene.render.fps / bpy.context.scene.render.fps_base))" 2>/dev/null | sed -n 's/.*OUTPUT_FPS=//p' | tail -1)
-          fi
-          if [[ -z "$FPS" ]]; then FPS=24; fi
-          shopt -s nullglob
-          FRAMES=(output/frames/*)
-          if (( ${#FRAMES[@]} == 0 )); then
-            echo "::error::Blender produced no frames"
-            exit 1
-          fi
-          ffmpeg -y -framerate "$FPS" -pattern_type glob -i 'output/frames/*' \
-            -c:v libx264 -pix_fmt yuv420p -crf 18 -movflags +faststart output/animation.mp4
+          test -s output/animation.mp4 || { echo "::error::Blender did not produce output/animation.mp4"; find output -maxdepth 2 -type f -print; exit 1; }
 
       - name: Upload rendered animation
         uses: actions/upload-artifact@v4
         with:
           name: blender-animation
-          path: output/
+          path: output/animation.mp4
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
