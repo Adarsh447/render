@@ -1,0 +1,93 @@
+name: Render Blender Animation
+
+on:
+  workflow_dispatch:
+    inputs:
+      blend_file:
+        description: "Path to the .blend file in the repository"
+        required: true
+        default: "animation.blend"
+      frame_start:
+        description: "First frame (leave blank to use the .blend settings)"
+        required: false
+        default: ""
+      frame_end:
+        description: "Last frame (leave blank to use the .blend settings)"
+        required: false
+        default: ""
+      fps:
+        description: "Output FPS (leave blank to use the .blend settings)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Check out project
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Validate project file
+        shell: bash
+        run: |
+          set -euo pipefail
+          FILE="${{ inputs.blend_file }}"
+          if [[ "$FILE" != *.blend ]]; then
+            echo "::error::The input must be a .blend file"
+            exit 1
+          fi
+          if [[ ! -f "$FILE" ]]; then
+            echo "::error::Could not find $FILE in the repository"
+            echo "Repository files:"
+            find . -maxdepth 3 -type f | sort | head -200
+            exit 1
+          fi
+
+      - name: Install Blender and FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y blender ffmpeg
+
+      - name: Render animation
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p output/frames
+          FILE="${{ inputs.blend_file }}"
+          ARGS=(--background "$FILE" --render-output "$(pwd)/output/frames/frame_")
+          if [[ -n "${{ inputs.frame_start }}" ]]; then ARGS+=(--frame-start "${{ inputs.frame_start }}"); fi
+          if [[ -n "${{ inputs.frame_end }}" ]]; then ARGS+=(--frame-end "${{ inputs.frame_end }}"); fi
+          blender "${ARGS[@]}" --render-anim
+
+      - name: Encode MP4
+        shell: bash
+        run: |
+          set -euo pipefail
+          FPS="${{ inputs.fps }}"
+          if [[ -z "$FPS" ]]; then
+            FPS="$(blender --background "${{ inputs.blend_file }}" --python-expr "import bpy; print('OUTPUT_FPS=' + str(bpy.context.scene.render.fps / bpy.context.scene.render.fps_base))" 2>/dev/null | sed -n 's/.*OUTPUT_FPS=//p' | tail -1)"
+          fi
+          if [[ -z "$FPS" ]]; then FPS=24; fi
+          shopt -s nullglob
+          FRAMES=(output/frames/*)
+          if (( ${#FRAMES[@]} == 0 )); then
+            echo "::error::Blender produced no frames"
+            exit 1
+          fi
+          ffmpeg -y -framerate "$FPS" -pattern_type glob -i 'output/frames/*' \
+            -c:v libx264 -pix_fmt yuv420p -crf 18 -movflags +faststart output/animation.mp4
+
+      - name: Upload rendered animation
+        uses: actions/upload-artifact@v4
+        with:
+          name: blender-animation
+          path: output/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
