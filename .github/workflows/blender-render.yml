@@ -98,6 +98,14 @@ jobs:
               image.generated_color = (0.5, 0.5, 0.5, 1.0)
               repaired.append((image.name, "neutral gray fallback"))
 
+          # Force Cycles on CPU so rendering does not depend on a working headless EGL/Eevee context.
+          scene = bpy.context.scene
+          scene.render.engine = 'CYCLES'
+          scene.cycles.device = 'CPU'
+          scene.cycles.samples = 32
+          scene.cycles.use_denoising = True
+          scene.render.image_settings.file_format = 'PNG'
+
           print("IMAGE_REPAIR_SUMMARY")
           for name, replacement in repaired:
               print(f"REPAIRED_IMAGE: {name} -> {replacement}")
@@ -112,10 +120,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p output/frames
-          # EEVEE needs EGL even in a headless Actions runner.
-          export EGL_PLATFORM=surfaceless
-          export LIBGL_ALWAYS_SOFTWARE=1
-          export MESA_LOADER_DRIVER_OVERRIDE=llvmpipe
+          # Cycles is forced to CPU in the repair script; no EGL/GPU context required.
           ARGS=(--background repaired_project.blend --render-output "$(pwd)/output/frames/frame_")
           if [[ -n "${{ inputs.frame_start || '' }}" ]]; then ARGS+=(--frame-start "${{ inputs.frame_start || '' }}"); fi
           if [[ -n "${{ inputs.frame_end || '' }}" ]]; then ARGS+=(--frame-end "${{ inputs.frame_end || '' }}"); fi
