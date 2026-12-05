@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       blend_file:
-        description: "Path to the .blend file in the repository"
+        description: "Path to the real .blend file in the repository"
         required: true
         default: "animation.blend"
       frame_start:
@@ -33,20 +33,25 @@ jobs:
         with:
           lfs: true
 
-      - name: Validate project file
+      - name: Validate project and available HDRI
         shell: bash
         run: |
           set -euo pipefail
           FILE="${{ inputs.blend_file }}"
-          if [[ "$FILE" != *.blend ]]; then
-            echo "::error::The input must be a .blend file"
+          if [[ "$FILE" != *.blend || ! -f "$FILE" ]]; then
+            echo "::error::Choose a .blend file that exists in the repository."
             exit 1
           fi
-          if [[ ! -f "$FILE" ]]; then
-            echo "::error::Could not find $FILE in the repository"
-            echo "Repository files:"
-            find . -maxdepth 3 -type f | sort | head -200
+          SIZE=$(stat -c%s "$FILE")
+          if (( SIZE < 1000 )); then
+            echo "::error::$FILE is only $SIZE bytes. It appears to be an empty placeholder, not your Blender project."
+            echo "Upload your actual .blend file to the repository, replacing the placeholder."
             exit 1
+          fi
+          if [[ -f meadow_2_4k.exr ]]; then
+            echo "Found meadow_2_4k.exr; it can be used as a fallback for missing EXR environment images."
+          else
+            echo "::warning::meadow_2_4k.exr is not in the repository."
           fi
 
       - name: Install Blender and FFmpeg
@@ -54,13 +59,58 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y blender ffmpeg
 
+      - name: Repair missing image references
+        shell: bash
+        run: |
+          cat > repair_missing_images.py <<'PY'
+          import bpy, os
+          from pathlib import Path
+
+          root = Path(os.getcwd())
+          fallback_hdri = root / "meadow_2_4k.exr"
+          repaired = []
+          for image in list(bpy.data.images):
+              if image.source not in {'FILE', 'TILED'}:
+                  continue
+              raw = bpy.path.abspath(image.filepath, library=image.library)
+              candidate = Path(raw) if raw else None
+              if candidate and candidate.exists():
+                  continue
+
+              # Reuse the supplied HDRI for missing EXR environment images.
+              if image.filepath.lower().endswith(".exr") and fallback_hdri.exists():
+                  image.filepath = str(fallback_hdri)
+                  try:
+                      image.reload()
+                  except Exception:
+                      pass
+                  repaired.append((image.name, "meadow_2_4k.exr"))
+                  continue
+
+              # Replace unavailable texture files with a neutral generated image.
+              # This keeps the render running, although the original texture detail is lost.
+              image.source = 'GENERATED'
+              image.generated_type = 'BLANK'
+              image.generated_width = 2
+              image.generated_height = 2
+              image.generated_color = (0.5, 0.5, 0.5, 1.0)
+              repaired.append((image.name, "neutral gray fallback"))
+
+          print("IMAGE_REPAIR_SUMMARY")
+          for name, replacement in repaired:
+              print(f"REPAIRED_IMAGE: {name} -> {replacement}")
+          bpy.ops.wm.save_as_mainfile(filepath=str(root / "repaired_project.blend"))
+          PY
+
+          FILE="${{ inputs.blend_file }}"
+          blender --background "$FILE" --python repair_missing_images.py
+
       - name: Render animation
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p output/frames
-          FILE="${{ inputs.blend_file }}"
-          ARGS=(--background "$FILE" --render-output "$(pwd)/output/frames/frame_")
+          ARGS=(--background repaired_project.blend --render-output "$(pwd)/output/frames/frame_")
           if [[ -n "${{ inputs.frame_start }}" ]]; then ARGS+=(--frame-start "${{ inputs.frame_start }}"); fi
           if [[ -n "${{ inputs.frame_end }}" ]]; then ARGS+=(--frame-end "${{ inputs.frame_end }}"); fi
           blender "${ARGS[@]}" --render-anim
@@ -71,7 +121,7 @@ jobs:
           set -euo pipefail
           FPS="${{ inputs.fps }}"
           if [[ -z "$FPS" ]]; then
-            FPS="$(blender --background "${{ inputs.blend_file }}" --python-expr "import bpy; print('OUTPUT_FPS=' + str(bpy.context.scene.render.fps / bpy.context.scene.render.fps_base))" 2>/dev/null | sed -n 's/.*OUTPUT_FPS=//p' | tail -1)"
+            FPS=$(blender --background repaired_project.blend --python-expr "import bpy; print('OUTPUT_FPS=' + str(bpy.context.scene.render.fps / bpy.context.scene.render.fps_base))" 2>/dev/null | sed -n 's/.*OUTPUT_FPS=//p' | tail -1)
           fi
           if [[ -z "$FPS" ]]; then FPS=24; fi
           shopt -s nullglob
