@@ -57,7 +57,7 @@ jobs:
       - name: Install Blender and FFmpeg
         run: |
           sudo apt-get update
-          sudo apt-get install -y blender ffmpeg
+          sudo apt-get install -y blender ffmpeg libegl1 libgl1 libgles2 libgbm1 libglx-mesa0 mesa-vulkan-drivers
 
       - name: Repair missing image references
         shell: bash
@@ -110,6 +110,10 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p output/frames
+          # EEVEE needs EGL even in a headless Actions runner.
+          export EGL_PLATFORM=surfaceless
+          export LIBGL_ALWAYS_SOFTWARE=1
+          export MESA_LOADER_DRIVER_OVERRIDE=llvmpipe
           ARGS=(--background repaired_project.blend --render-output "$(pwd)/output/frames/frame_")
           if [[ -n "${{ inputs.frame_start }}" ]]; then ARGS+=(--frame-start "${{ inputs.frame_start }}"); fi
           if [[ -n "${{ inputs.frame_end }}" ]]; then ARGS+=(--frame-end "${{ inputs.frame_end }}"); fi
